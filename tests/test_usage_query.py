@@ -1,6 +1,7 @@
 """Tests for UsageQueryExporter navigation, interaction order, and export handling."""
 
 import asyncio
+import logging
 from contextlib import asynccontextmanager
 from datetime import date
 from pathlib import Path
@@ -949,3 +950,271 @@ class TestUsageQueryExporterInteractions:
 
         btn_mock.click.assert_awaited_once()
         daily_option.click.assert_awaited_once()
+
+
+class TestExportFailureArtifact:
+    """Task 3: export/download failures emit timestamped logs_dir artifacts."""
+
+    @pytest.fixture
+    def exporter_with_logs(self, config: Config, tmp_path: Path) -> UsageQueryExporter:
+        config.logs_dir = tmp_path / "logs"
+        config.image_dir = tmp_path / "images"
+        return UsageQueryExporter(config)
+
+    @pytest.mark.asyncio
+    async def test_export_failure_writes_logs_dir_artifact(
+        self, exporter_with_logs: UsageQueryExporter, tmp_path: Path
+    ):
+        """An export-menu failure captures a timestamped artifact under logs_dir."""
+        page = AsyncMock()
+
+        async def _write(path: str) -> None:
+            Path(path).write_bytes(b"\x89PNG\r\n\x1a\n")
+
+        page.screenshot = AsyncMock(side_effect=_write)
+        menu = make_mock_locator()
+        menu.wait_for = AsyncMock(side_effect=PlaywrightTimeoutError("menu not visible"))
+        page.locator = MagicMock(return_value=menu)
+        exporter_with_logs._wait_for_loading = AsyncMock()
+
+        with pytest.raises(UsageQueryError, match="Failed to open the export menu"):
+            await exporter_with_logs._export_and_download(page)
+
+        artifacts = list((tmp_path / "logs").glob("failure_export_download_*.png"))
+        assert len(artifacts) == 1
+        # Existing image_dir screenshot is preserved alongside the new artifact.
+        assert (tmp_path / "images" / "error_export_failed.png").exists()
+
+    @pytest.mark.asyncio
+    async def test_wrapped_error_excludes_raw_exception_text(
+        self, exporter_with_logs: UsageQueryExporter
+    ):
+        """The wrapped public error drops raw exception text but keeps the cause."""
+        page = AsyncMock()
+        menu = make_mock_locator()
+        menu.wait_for = AsyncMock(
+            side_effect=PlaywrightTimeoutError("boom token=SECRET123 ?ticket=TGT")
+        )
+        page.locator = MagicMock(return_value=menu)
+        exporter_with_logs._wait_for_loading = AsyncMock()
+
+        with pytest.raises(UsageQueryError) as excinfo:
+            await exporter_with_logs._export_and_download(page)
+
+        message = str(excinfo.value)
+        assert "SECRET123" not in message
+        assert "TGT" not in message
+        # Cause chain preserved for local debugging.
+        assert excinfo.value.__cause__ is not None
+
+    @pytest.mark.asyncio
+    async def test_download_failure_writes_artifact_and_hides_raw_text(
+        self, exporter_with_logs: UsageQueryExporter, tmp_path: Path
+    ):
+        """A download-execution failure captures an artifact and hides raw text."""
+        page = AsyncMock()
+
+        async def _write(path: str) -> None:
+            Path(path).write_bytes(b"\x89PNG\r\n\x1a\n")
+
+        page.screenshot = AsyncMock(side_effect=_write)
+        menu = make_mock_locator()
+        option = make_mock_locator()
+        download_btn = make_mock_locator()
+        download_btn.wait_for = AsyncMock()
+        download_btn.click = AsyncMock(side_effect=RuntimeError("net::ERR token=SECRET123"))
+
+        def locator_se(sel: str):
+            if ":has-text('Export')" in sel or "aria-label*='Export'" in sel:
+                return menu
+            if "role='menuitem'" in sel or "v-menubar-popup" in sel or "Export to xlsx" in sel:
+                return option
+            return download_btn
+
+        page.locator = MagicMock(side_effect=locator_se)
+        exporter_with_logs._wait_for_loading = AsyncMock()
+
+        @asynccontextmanager
+        async def mock_expect_download(*args, **kwargs):
+            mock_info = MagicMock()
+            fut: asyncio.Future = asyncio.Future()
+            fut.set_exception(RuntimeError("download blew up token=SECRET123"))
+            mock_info.value = fut
+            yield mock_info
+
+        page.expect_download = mock_expect_download
+
+        with pytest.raises(UsageQueryError) as excinfo:
+            await exporter_with_logs._export_and_download(page)
+
+        assert "SECRET123" not in str(excinfo.value)
+        artifacts = list((tmp_path / "logs").glob("failure_export_download_*.png"))
+        assert len(artifacts) == 1
+
+
+class TestExportSubstageDiagnostics:
+    """Gaps 2+3: export substages, selectors, search/sort, fallback, success."""
+
+    @pytest.fixture
+    def exporter_with_logs(self, config: Config, tmp_path: Path) -> UsageQueryExporter:
+        config.logs_dir = tmp_path / "logs"
+        config.image_dir = tmp_path / "images"
+        return UsageQueryExporter(config)
+
+    @staticmethod
+    def _page(locator):
+        page = AsyncMock()
+
+        async def _write(path: str) -> None:
+            Path(path).write_bytes(b"\x89PNG\r\n\x1a\n")
+
+        page.screenshot = AsyncMock(side_effect=_write)
+        page.locator = MagicMock(side_effect=locator)
+        page.evaluate = AsyncMock(
+            return_value={"grids": 1, "windows": 0, "dialogs": 0, "buttons": 2}
+        )
+        return page
+
+    @pytest.mark.asyncio
+    async def test_export_menu_failure_logs_substage_and_selectors(
+        self, exporter_with_logs: UsageQueryExporter, tmp_path: Path, caplog
+    ):
+        """Export-menu failure records export_menu_failed + selector presence."""
+        menu = make_mock_locator()
+        menu.wait_for = AsyncMock(side_effect=PlaywrightTimeoutError("menu not visible"))
+        page = self._page(lambda sel: menu)
+        exporter_with_logs._wait_for_loading = AsyncMock()
+
+        with caplog.at_level(logging.INFO, logger="cmp_automation.diagnostics"):
+            with pytest.raises(UsageQueryError, match="Failed to open the export menu"):
+                await exporter_with_logs._export_and_download(page)
+
+        assert "export_menu_failed" in caplog.text
+        assert "selector_present" in caplog.text
+        assert "selector_visible" in caplog.text
+        assert len(list((tmp_path / "logs").glob("failure_export_download_*.png"))) == 1
+
+    @pytest.mark.asyncio
+    async def test_download_wait_timeout_logs_substage(
+        self, exporter_with_logs: UsageQueryExporter, tmp_path: Path, caplog
+    ):
+        """A Download-button wait timeout records export_download_wait_timeout."""
+        menu = make_mock_locator()
+        option = make_mock_locator()
+        download_btn = make_mock_locator()
+        download_btn.wait_for = AsyncMock(side_effect=PlaywrightTimeoutError("no download"))
+
+        def locator_se(sel: str):
+            if ":has-text('Export')" in sel or "aria-label*='Export'" in sel:
+                return menu
+            if "role='menuitem'" in sel or "v-menubar-popup" in sel or "Export to xlsx" in sel:
+                return option
+            return download_btn
+
+        page = self._page(locator_se)
+        exporter_with_logs._wait_for_loading = AsyncMock()
+
+        with caplog.at_level(logging.INFO, logger="cmp_automation.diagnostics"):
+            with pytest.raises(UsageQueryError, match="timed out waiting for Download button"):
+                await exporter_with_logs._export_and_download(page)
+
+        assert "export_download_wait_timeout" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_search_failure_writes_export_search_artifact(
+        self, exporter_with_logs: UsageQueryExporter, tmp_path: Path
+    ):
+        """A search-button failure writes failure_export_search_*.png."""
+        btn = make_mock_locator()
+        btn.wait_for = AsyncMock(side_effect=PlaywrightTimeoutError("no search"))
+        page = self._page(lambda sel: btn)
+        exporter_with_logs._wait_for_loading = AsyncMock()
+
+        with pytest.raises(UsageQueryError, match="Failed to find or click primary search button"):
+            await exporter_with_logs._submit_search(page)
+
+        assert len(list((tmp_path / "logs").glob("failure_export_search_*.png"))) == 1
+
+    @pytest.mark.asyncio
+    async def test_sort_failure_writes_export_sort_artifact(
+        self, exporter_with_logs: UsageQueryExporter, tmp_path: Path
+    ):
+        """A sort-header wait failure writes failure_export_sort_*.png (swallowed)."""
+        header = make_mock_locator()
+        header.wait_for = AsyncMock(side_effect=PlaywrightTimeoutError("no header"))
+        page = self._page(lambda sel: header)
+        exporter_with_logs._wait_for_loading = AsyncMock()
+
+        await exporter_with_logs._sort_total_data_usage_descending(page)
+
+        assert len(list((tmp_path / "logs").glob("failure_export_sort_*.png"))) == 1
+
+    @pytest.mark.asyncio
+    async def test_logs_dir_none_falls_back_to_excel_output_logs(
+        self, config: Config, tmp_path: Path
+    ):
+        """With logs_dir unset the export artifact lands in excel_output_dir / 'logs'."""
+        config.logs_dir = None
+        config.excel_output_dir = tmp_path / "reports"
+        config.image_dir = tmp_path / "images"
+        exporter = UsageQueryExporter(config)
+        menu = make_mock_locator()
+        menu.wait_for = AsyncMock(side_effect=PlaywrightTimeoutError("menu not visible"))
+        page = self._page(lambda sel: menu)
+        exporter._wait_for_loading = AsyncMock()
+
+        with pytest.raises(UsageQueryError):
+            await exporter._export_and_download(page)
+
+        assert len(list((tmp_path / "reports" / "logs").glob("failure_export_download_*.png"))) == 1
+
+    @pytest.mark.asyncio
+    async def test_successful_export_writes_no_failure_artifact(
+        self, exporter_with_logs: UsageQueryExporter, tmp_path: Path
+    ):
+        """A successful export flow never writes a failure_*.png."""
+        page = AsyncMock()
+        raw_download_path = tmp_path / "downloads" / "ok.xlsx"
+        import openpyxl
+
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["Date", "ICCID", "Total Data Usage"])
+        wb.save(raw_download_path)
+
+        menu = make_mock_locator()
+        option = make_mock_locator()
+        download_btn = make_mock_locator()
+
+        page.locator = MagicMock(
+            side_effect=lambda sel: (
+                menu
+                if ":has-text('Export')" in sel or "aria-label*='Export'" in sel
+                else (
+                    option
+                    if "role='menuitem'" in sel
+                    or "v-menubar-popup" in sel
+                    or "Export to xlsx" in sel
+                    else download_btn
+                )
+            )
+        )
+        exporter_with_logs._wait_for_loading = AsyncMock()
+
+        download_mock = AsyncMock()
+        download_mock.suggested_filename = "ok.xlsx"
+        download_mock.save_as = AsyncMock()
+
+        @asynccontextmanager
+        async def mock_expect_download(*args, **kwargs):
+            mock_info = MagicMock()
+            fut: asyncio.Future = asyncio.Future()
+            fut.set_result(download_mock)
+            mock_info.value = fut
+            yield mock_info
+
+        page.expect_download = mock_expect_download
+
+        res = await exporter_with_logs._export_and_download(page)
+        assert res.name == "ok.xlsx"
+        assert list((tmp_path / "logs").glob("failure_*.png")) == []

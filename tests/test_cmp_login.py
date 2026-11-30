@@ -1086,3 +1086,196 @@ class TestWaitForTokenPage:
 
         with pytest.raises(AuthenticationError, match="Token page did not load"):
             await login._wait_for_token_page(page)
+
+
+class TestFailureArtifactCapture:
+    """Task 2: auth failure boundaries emit timestamped logs_dir artifacts."""
+
+    @pytest.fixture
+    def login(self, config, tmp_path):
+        config.image_dir = tmp_path / "images"
+        config.logs_dir = tmp_path / "logs"
+        return CMPLogin(config, MailboxClient(config))
+
+    @staticmethod
+    def _page():
+        page = MagicMock()
+        page.url = "https://ep.iotcc.telkomsel.com/cas/login?ticket=TGT-secret"
+
+        async def _write(path: str) -> None:
+            Path(path).write_bytes(b"\x89PNG\r\n\x1a\n")
+
+        page.screenshot = AsyncMock(side_effect=_write)
+        page.locator = MagicMock(side_effect=PlaywrightError("target closed"))
+        return page
+
+    @pytest.mark.asyncio
+    async def test_token_failure_writes_logs_dir_artifact(self, login):
+        """A token-page timeout captures a timestamped artifact under logs_dir."""
+        page = self._page()
+
+        with pytest.raises(AuthenticationError, match="Token page did not load"):
+            await login._wait_for_token_page(page)
+
+        artifacts = list((login.config.logs_dir).glob("failure_auth_token_*.png"))
+        assert len(artifacts) == 1
+        # Existing image_dir screenshot is preserved alongside the new artifact.
+        assert (login.config.image_dir / "error_token_page_failed.png").exists()
+        page.screenshot.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_auth_verification_failure_writes_logs_dir_artifact(self, login):
+        """A failed auth verification captures a timestamped artifact under logs_dir."""
+        page = AsyncMock()
+        page.url = "https://ep.iotcc.telkomsel.com/"
+
+        async def _write(path: str) -> None:
+            Path(path).write_bytes(b"\x89PNG\r\n\x1a\n")
+
+        page.screenshot = AsyncMock(side_effect=_write)
+        page.evaluate = AsyncMock(return_value="https://ep.iotcc.telkomsel.com/")
+
+        with pytest.raises(AuthenticationError, match="Products page was not reached"):
+            await login._verify_authentication(page)
+
+        artifacts = list((login.config.logs_dir).glob("failure_auth_verify_*.png"))
+        assert len(artifacts) == 1
+
+    @pytest.mark.asyncio
+    async def test_capture_failure_does_not_mask_authentication_error(self, login):
+        """A failing artifact capture still raises the original AuthenticationError."""
+        page = self._page()
+        page.screenshot = AsyncMock(side_effect=PlaywrightError("page closed token=SECRET123"))
+
+        with pytest.raises(AuthenticationError, match="Token page did not load"):
+            await login._wait_for_token_page(page)
+
+    @pytest.mark.asyncio
+    async def test_artifact_log_excludes_raw_url_and_secret(self, login, caplog):
+        """The artifact log line carries only safe category/counts, never raw URL."""
+        page = self._page()
+
+        with caplog.at_level(logging.INFO, logger="cmp_automation.diagnostics"):
+            with pytest.raises(AuthenticationError):
+                await login._wait_for_token_page(page)
+
+        assert "TGT-secret" not in caplog.text
+        assert "SECRET123" not in caplog.text
+
+
+class TestSubmitFailureArtifact:
+    """Gaps 1+3: submit failures capture artifacts with selector presence."""
+
+    @pytest.fixture
+    def login(self, config, tmp_path):
+        config.image_dir = tmp_path / "images"
+        config.logs_dir = tmp_path / "logs"
+        return CMPLogin(config, MailboxClient(config))
+
+    @staticmethod
+    def _page(locator_side_effect):
+        page = MagicMock()
+        page.url = "https://ep.iotcc.telkomsel.com/cas/login?ticket=TGT-secret"
+
+        async def _write(path: str) -> None:
+            Path(path).write_bytes(b"\x89PNG\r\n\x1a\n")
+
+        page.screenshot = AsyncMock(side_effect=_write)
+        page.locator = MagicMock(side_effect=locator_side_effect)
+        page.evaluate = AsyncMock(
+            return_value={"inputs": 1, "passwords": 1, "buttons": 0, "forms": 1}
+        )
+        page.wait_for_timeout = AsyncMock()
+        return page
+
+    @pytest.mark.asyncio
+    async def test_missing_submit_button_captures_auth_token_submit_artifact(
+        self, login, caplog
+    ):
+        """A missing token submit button writes failure_auth_token_submit_*.png."""
+        button = MagicMock()
+        button.first = button
+        button.count = AsyncMock(return_value=0)
+        field = MagicMock()
+        field.first = field
+        field.count = AsyncMock(return_value=0)
+
+        def locator_se(selector: str):
+            if selector in login.TOKEN_SUBMIT_SELECTORS:
+                return button
+            return field
+
+        page = self._page(locator_se)
+
+        with caplog.at_level(logging.INFO, logger="cmp_automation.diagnostics"):
+            with patch.object(login, "_try_fill", new=AsyncMock(return_value=True)):
+                with pytest.raises(
+                    AuthenticationError, match="Could not find token submit button"
+                ):
+                    await login._submit_token(page, "123456")
+
+        artifacts = list((login.config.logs_dir).glob("failure_auth_token_submit_*.png"))
+        assert len(artifacts) == 1
+        # Selector presence/visibility and structural counts are logged, no text.
+        assert "selector_present" in caplog.text
+        assert "selector_visible" in caplog.text
+        assert "TGT-secret" not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_missing_token_input_captures_artifact(self, login):
+        """A missing token input field also captures an auth_token_submit artifact."""
+        page = self._page(lambda sel: MagicMock(first=MagicMock(count=AsyncMock(return_value=0))))
+
+        with patch.object(login, "_try_fill", new=AsyncMock(return_value=False)):
+            with pytest.raises(AuthenticationError, match="Could not find token input field"):
+                await login._submit_token(page, "123456")
+
+        assert len(list((login.config.logs_dir).glob("failure_auth_token_submit_*.png"))) == 1
+
+    @pytest.mark.asyncio
+    async def test_missing_login_submit_captures_auth_login_submit_artifact(self, login):
+        """A missing login submit button writes failure_auth_login_submit_*.png."""
+        hidden = MagicMock()
+        hidden.first = hidden
+        hidden.count = AsyncMock(return_value=0)
+        hidden.wait_for = AsyncMock(side_effect=PlaywrightTimeoutError("hidden"))
+        page = self._page(lambda sel: hidden)
+
+        with pytest.raises(AuthenticationError, match="Could not find login submit button"):
+            await login._submit_login(page)
+
+        assert len(list((login.config.logs_dir).glob("failure_auth_login_submit_*.png"))) == 1
+
+    @pytest.mark.asyncio
+    async def test_logs_dir_none_falls_back_to_excel_output_logs(self, config, tmp_path):
+        """With logs_dir unset the artifact lands in excel_output_dir / 'logs'."""
+        config.logs_dir = None
+        config.excel_output_dir = tmp_path / "reports"
+        config.image_dir = tmp_path / "images"
+        login = CMPLogin(config, MailboxClient(config))
+        hidden = MagicMock()
+        hidden.first = hidden
+        hidden.count = AsyncMock(return_value=0)
+        hidden.wait_for = AsyncMock(side_effect=PlaywrightTimeoutError("hidden"))
+        page = self._page(lambda sel: hidden)
+
+        with pytest.raises(AuthenticationError, match="Could not find login submit button"):
+            await login._submit_login(page)
+
+        assert len(list((tmp_path / "reports" / "logs").glob("failure_auth_login_submit_*.png"))) == 1
+
+    @pytest.mark.asyncio
+    async def test_successful_login_writes_no_failure_artifact(self, config, tmp_path):
+        """A successful login flow never writes a failure_*.png."""
+        config.logs_dir = tmp_path / "logs"
+        config.image_dir = tmp_path / "images"
+        mailbox = MailboxClient(config)
+        login = CMPLogin(config, mailbox)
+        page = AsyncMock()
+
+        with (
+            patch.object(login, "_is_authenticated", new=AsyncMock(return_value=True)),
+        ):
+            await login.login(page)
+
+        assert list((tmp_path / "logs").glob("failure_*.png")) == []

@@ -37,8 +37,27 @@ output/
 ├─ reports/  # generated monthly Excel workbooks (Daily-Data-Usage-M2M-YYYYMM.xlsx)
 ├─ raw/      # preserved portal XLSX files
 ├─ images/   # timestamped dashboard captures (dashboard_YYYYMMDD_HHMMSS.png)
-└─ logs/     # structured run logs (app.log)
+└─ logs/     # structured run logs (app.log) + failure screenshots (failure_*.png)
 ```
+
+### Failure diagnostic screenshots (private)
+
+When CMP login or export/download fails, a timestamped screenshot is saved under
+the resolved logs directory (`LOGS_DIR`, or `output/logs/` when unset):
+
+```text
+failure_<stage>_<UTC timestamp>_<n>.png
+```
+
+Stages: `auth_token` (token page never loaded), `auth_verify` (Products page
+never reached), `export_download` (export/download failure). These screenshots
+are **private and sensitive**: they can capture the logged-in portal. They are
+written owner-only (`0600`) where the platform supports it. The accompanying
+log line is sanitized to an allow-listed category, URL category, and structural
+DOM counts only - never raw URLs, page text, form values, cookies, OTPs, or
+exception strings. The existing `output/images/error_*.png` screenshots are
+preserved unchanged. Diagnostic capture is best-effort and never masks the
+original error.
 
 ## Usage
 

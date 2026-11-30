@@ -13,12 +13,15 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, cast
+from urllib.parse import urlparse
 
 import openpyxl
 from playwright.async_api import Locator, Page
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
+from .auth_diag import classify_url_state
 from .config import Config
+from .diagnostics import capture_failure_artifact, resolve_logs_dir
 from .exceptions import (
     ExportDialogCloseError,
     SortOrderError,
@@ -117,16 +120,106 @@ class UsageQueryExporter:
             rows=rows,
         )
 
-    async def _capture_error_screenshot(self, page: Page, filename: str) -> None:
-        """Capture error screenshot to configured image dir or default output/images."""
+    async def _capture_error_screenshot(self, page: Page, filename: str) -> Path | None:
+        """Capture error screenshot to configured image dir or default output/images.
+
+        Returns the screenshot path on success (so the failure artifact helper
+        can reuse it without a second capture), or ``None`` on failure.
+        """
         screenshot_dir = self.config.image_dir or Path("output/images")
         screenshot_path = Path(screenshot_dir) / filename
         try:
             screenshot_path.parent.mkdir(parents=True, exist_ok=True)
             await page.screenshot(path=str(screenshot_path))
             logger.warning("Saved error screenshot to: %s", screenshot_path)
+            return screenshot_path
         except Exception as ss_err:
-            logger.debug("Failed to capture error screenshot: %s", ss_err)
+            logger.debug("Failed to capture error screenshot: %s", type(ss_err).__name__)
+            return None
+
+    async def _capture_failure_artifact(
+        self,
+        page: Page,
+        *,
+        stage: str,
+        category: str,
+        source_screenshot: Path | None,
+        selectors: list[str] | None = None,
+        extra: dict[str, str | int | bool | None] | None = None,
+    ) -> None:
+        """Capture a sanitized logs_dir failure artifact; never raises.
+
+        Export diagnostics stay metadata-only: URL category (never the raw URL),
+        safe structural DOM counts (grids/windows/dialogs/buttons), and - for the
+        expected control ``selectors`` - presence/visibility counts. No page text,
+        form values, or exception string is read. Best-effort: a capture error is
+        swallowed so the original UsageQueryError is never masked.
+        """
+        try:
+            details: dict[str, str | int | bool | None] = {
+                "url_category": classify_url_state(page.url, self._approved_host())
+            }
+            details.update(await self._dom_counts(page))
+            if selectors:
+                presence, visibility = await self._selector_presence(page, selectors)
+                details["selector_present"] = presence
+                details["selector_visible"] = visibility
+            if extra:
+                details.update(extra)
+            await capture_failure_artifact(
+                page,
+                logs_dir=resolve_logs_dir(self.config),
+                stage=stage,
+                category=category,
+                details=details,
+                source_screenshot=source_screenshot,
+            )
+        except Exception:
+            # Diagnostic capture must never change the workflow result.
+            pass
+
+    async def _dom_counts(self, page: Page) -> dict[str, int]:
+        """Return safe structural DOM counts (grids/windows/dialogs/buttons)."""
+        try:
+            info = await page.evaluate(
+                """() => ({
+                    grids: document.querySelectorAll('[role="grid"], .v-grid').length,
+                    windows: document.querySelectorAll('.v-window').length,
+                    dialogs: document.querySelectorAll('[role="dialog"]').length,
+                    buttons: document.querySelectorAll('button').length
+                })"""
+            )
+        except Exception:
+            return {}
+        if not isinstance(info, dict):
+            return {}
+        counts: dict[str, int] = {}
+        for key in ("grids", "windows", "dialogs", "buttons"):
+            value = info.get(key)
+            if isinstance(value, int):
+                counts[key] = value
+        return counts
+
+    async def _selector_presence(
+        self, page: Page, selectors: list[str]
+    ) -> tuple[int, int]:
+        """Count how many ``selectors`` are present / visible. Never reads text."""
+        present = 0
+        visible = 0
+        for selector in selectors:
+            try:
+                locator = page.locator(selector).first
+                if await locator.count() > 0:
+                    present += 1
+                    if await locator.is_visible():
+                        visible += 1
+            except Exception:
+                continue
+        return present, visible
+
+    def _approved_host(self) -> str | None:
+        """Derive the approved portal host from the configured Products URL."""
+        return urlparse(self.config.cmp_products_url).hostname
 
     async def _wait_for_loading(self, page: Page, timeout_ms: int = 15000) -> None:
         """Wait for active Vaadin loading indicator to disappear."""
@@ -453,7 +546,14 @@ class UsageQueryExporter:
                     await page.keyboard.press("Escape")
                     await search_btn.evaluate("el => el.click()")
         except Exception as e:
-            await self._capture_error_screenshot(page, "error_search_failed.png")
+            shot = await self._capture_error_screenshot(page, "error_search_failed.png")
+            await self._capture_failure_artifact(
+                page,
+                stage="export_search",
+                category="export_search_failed",
+                source_screenshot=shot,
+                selectors=[self.SEARCH_BUTTON_SELECTOR],
+            )
             raise UsageQueryError("Failed to find or click primary search button") from e
 
         await self._wait_for_loading(page, timeout_ms=60000)
@@ -482,7 +582,19 @@ class UsageQueryExporter:
                 await header.click(force=True, timeout=5000)
                 await self._wait_for_loading(page, timeout_ms=5000)
             except Exception as wait_exc:
-                await self._capture_error_screenshot(page, "error_sort_failed.png")
+                shot = await self._capture_error_screenshot(page, "error_sort_failed.png")
+                await self._capture_failure_artifact(
+                    page,
+                    stage="export_sort",
+                    category="export_sort_failed",
+                    source_screenshot=shot,
+                    selectors=[
+                        ".v-table-header-cell",
+                        "th",
+                        ".v-table-caption-container",
+                        "[role='columnheader']",
+                    ],
+                )
                 raise wait_exc
 
             get_attribute = getattr(header, "get_attribute", None)
@@ -515,6 +627,7 @@ class UsageQueryExporter:
 
     async def _export_and_download(self, page: Page) -> Path:
         """Open export menubar, click Export to xlsx, wait, and download once."""
+        substage = "export_menu_failed"
         try:
             await page.keyboard.press("Escape")
             await self._wait_for_loading(page, timeout_ms=10000)
@@ -551,6 +664,7 @@ class UsageQueryExporter:
                 raise UsageQueryError("Failed to open the export menu") from exc
 
             # Click Export to xlsx
+            substage = "export_option_failed"
             import re
 
             export_option = (
@@ -580,6 +694,7 @@ class UsageQueryExporter:
                 raise UsageQueryError("Failed to click 'Export to xlsx'") from e
 
             # Wait for export processing and Download button
+            substage = "export_download_wait_timeout"
             logger.info("Waiting for export processing popup")
             download_btn = page.locator(
                 "div[role='button']:has-text('Download'), .v-button:has-text('Download')"
@@ -592,6 +707,7 @@ class UsageQueryExporter:
                 ) from e
 
             # Download once and preserve portal raw filename
+            substage = "export_download_failed"
             try:
                 async with page.expect_download(timeout=120000) as download_info:
                     await download_btn.click()
@@ -615,6 +731,7 @@ class UsageQueryExporter:
                 shutil.move(staged_path, save_path)
 
             # Validate file
+            substage = "export_invalid_file"
             if not save_path.exists() or save_path.stat().st_size == 0:
                 raise UsageQueryError(f"Downloaded file is missing or empty: {save_path}")
 
@@ -629,11 +746,40 @@ class UsageQueryExporter:
 
             return save_path
         except UsageQueryError:
-            await self._capture_error_screenshot(page, "error_export_failed.png")
+            shot = await self._capture_error_screenshot(page, "error_export_failed.png")
+            await self._capture_failure_artifact(
+                page,
+                stage="export_download",
+                category=substage,
+                source_screenshot=shot,
+                selectors=self._export_control_selectors(substage),
+            )
             raise
         except Exception as exc:
-            await self._capture_error_screenshot(page, "error_export_failed.png")
-            raise UsageQueryError(f"Export and download failed: {exc}") from exc
+            shot = await self._capture_error_screenshot(page, "error_export_failed.png")
+            await self._capture_failure_artifact(
+                page,
+                stage="export_download",
+                category=substage,
+                source_screenshot=shot,
+                selectors=self._export_control_selectors(substage),
+            )
+            # Strip raw exception text (may embed URLs, tokens, page content)
+            # from the public message; keep the cause chain for local debugging.
+            raise UsageQueryError("Export and download failed") from exc
+
+    @staticmethod
+    def _export_control_selectors(substage: str) -> list[str]:
+        """Expected control selectors for the given export substage."""
+        if substage == "export_menu_failed":
+            return [
+                ".v-menubar-menuitem:has-text('Export')",
+                "[aria-label*='Export' i]",
+                "span.v-menubar-menuitem",
+            ]
+        if substage == "export_option_failed":
+            return ["span.v-menubar-menuitem-caption", ".v-menubar-popup [role='menuitem']"]
+        return ["div[role='button']:has-text('Download')", ".v-button:has-text('Download')"]
 
     async def _close_export_dialog(self, page: Page) -> None:
         """Click Close on export popup and verify dialog is hidden."""

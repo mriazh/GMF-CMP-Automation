@@ -12,8 +12,9 @@ from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import Locator, Page
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
-from .auth_diag import AuthDiag
+from .auth_diag import AuthDiag, classify_url_state
 from .config import Config
+from .diagnostics import capture_failure_artifact, resolve_logs_dir
 from .exceptions import (
     AuthenticationError,
     BrowserError,
@@ -321,6 +322,12 @@ class CMPLogin:
                     return
             except (PlaywrightTimeoutError, PlaywrightError):
                 continue
+        await self._capture_failure_artifact(
+            page,
+            stage="auth_login_submit",
+            category="login_submit_missing",
+            selectors=self.SUBMIT_SELECTORS,
+        )
         raise AuthenticationError("Could not find login submit button")
 
     async def _wait_for_token_page(self, page: Page) -> None:
@@ -350,7 +357,13 @@ class CMPLogin:
                 logger.info("Token page loaded after login re-submission")
                 return
 
-        await self._capture_token_failure_screenshot(page)
+        error_shot = await self._capture_token_failure_screenshot(page)
+        await self._capture_failure_artifact(
+            page,
+            stage="auth_token",
+            category="token_page_missing",
+            source_screenshot=error_shot,
+        )
         current_url = self._sanitize_url(self._read_page_url(page))
         details = f"URL: {current_url}"
         if error_selectors:
@@ -424,16 +437,101 @@ class CMPLogin:
                 continue
         logger.warning("Login re-submission found no usable submit control")
 
-    async def _capture_token_failure_screenshot(self, page: Page) -> None:
-        """Capture the token-page failure screenshot; never mask the real error."""
+    async def _capture_token_failure_screenshot(self, page: Page) -> Path | None:
+        """Capture the token-page failure screenshot; never mask the real error.
+
+        Returns the screenshot path on success (so the failure artifact helper
+        can reuse it without a second capture), or ``None`` on failure.
+        """
         try:
             img_dir = Path(self.config.image_dir or "output/images")
             img_dir.mkdir(parents=True, exist_ok=True)
-            await page.screenshot(path=str(img_dir / "error_token_page_failed.png"))
+            shot = img_dir / "error_token_page_failed.png"
+            await page.screenshot(path=str(shot))
+            return shot
         except Exception:
             # A missing directory or a dying page must not replace the
             # AuthenticationError that reports the real failure.
+            return None
+
+    async def _capture_failure_artifact(
+        self,
+        page: Page,
+        *,
+        stage: str,
+        category: str,
+        source_screenshot: Path | None = None,
+        selectors: list[str] | None = None,
+    ) -> None:
+        """Capture a sanitized logs_dir failure artifact; never raises.
+
+        Records only the URL category, safe structural DOM counts, and - for the
+        expected stage ``selectors`` - presence/visibility booleans. Never reads
+        element text or values, the raw URL, or the exception string, so nothing
+        sensitive reaches the artifact log. Best-effort: a capture error is
+        swallowed so the original AuthenticationError is never masked.
+        """
+        try:
+            url_category = classify_url_state(
+                self._read_page_url(page), self._approved_host()
+            )
+            details: dict[str, str | int | bool | None] = {"url_category": url_category}
+            dom = await self._dom_counts(page)
+            details.update(dom)
+            if selectors:
+                presence, visibility = await self._selector_presence(page, selectors)
+                details["selector_present"] = presence
+                details["selector_visible"] = visibility
+            await capture_failure_artifact(
+                page,
+                logs_dir=resolve_logs_dir(self.config),
+                stage=stage,
+                category=category,
+                details=details,
+                source_screenshot=source_screenshot,
+            )
+        except Exception:
+            # Diagnostic capture must never change the workflow result.
             pass
+
+    async def _selector_presence(
+        self, page: Page, selectors: list[str]
+    ) -> tuple[int, int]:
+        """Count how many ``selectors`` are present / visible. Never reads text.
+
+        Returns ``(present, visible)`` counts across the selector list. A probe
+        error on one selector is treated as not-present, never raised.
+        """
+        present = 0
+        visible = 0
+        for selector in selectors:
+            try:
+                locator = page.locator(selector).first
+                if await locator.count() > 0:
+                    present += 1
+                    if await locator.is_visible():
+                        visible += 1
+            except Exception:
+                continue
+        return present, visible
+
+    async def _dom_counts(self, page: Page) -> dict[str, int]:
+        """Return the safe structural DOM counts, or empty on any failure."""
+        try:
+            info = await page.evaluate(self._AUTH_DIAGNOSTIC_JS)
+        except Exception:
+            return {}
+        if not isinstance(info, dict):
+            return {}
+        counts: dict[str, int] = {}
+        for key in ("inputs", "passwords", "buttons", "forms", "grids", "windows", "dialogs"):
+            value = info.get(key)
+            if isinstance(value, int):
+                counts[key] = value
+        body_children = info.get("bodyChildren")
+        if isinstance(body_children, list):
+            counts["body_children"] = len(body_children)
+        return counts
 
     async def _retrieve_otp(self) -> OTPToken:
         """Retrieve OTP directly from the corporate mailbox via IMAP."""
@@ -464,6 +562,12 @@ class CMPLogin:
 
         token_filled = await self._try_fill(page, self.TOKEN_INPUT_SELECTORS, token, "token")
         if not token_filled:
+            await self._capture_failure_artifact(
+                page,
+                stage="auth_token_submit",
+                category="token_input_missing",
+                selectors=self.TOKEN_INPUT_SELECTORS,
+            )
             raise AuthenticationError("Could not find token input field")
 
         for selector in self.TOKEN_SUBMIT_SELECTORS:
@@ -489,6 +593,12 @@ class CMPLogin:
             except Exception:
                 continue
 
+        await self._capture_failure_artifact(
+            page,
+            stage="auth_token_submit",
+            category="token_submit_missing",
+            selectors=self.TOKEN_SUBMIT_SELECTORS,
+        )
         raise AuthenticationError("Could not find token submit button")
 
     def _approved_host(self) -> str | None:
@@ -657,12 +767,20 @@ class CMPLogin:
         # into the raised error; keep only scheme, netloc, and path.
         current_url = self._sanitize_url(self._read_page_url(page))
         dom_summary = await self._get_dom_summary(page)
+        error_shot: Path | None = None
         try:
             img_dir = Path("output/images")
             img_dir.mkdir(parents=True, exist_ok=True)
-            await page.screenshot(path=str(img_dir / "error_auth_failed.png"))
+            error_shot = img_dir / "error_auth_failed.png"
+            await page.screenshot(path=str(error_shot))
         except Exception:
-            pass
+            error_shot = None
+        await self._capture_failure_artifact(
+            page,
+            stage="auth_verify",
+            category="auth_verification_failed",
+            source_screenshot=error_shot,
+        )
         raise AuthenticationError(
             "Authentication verification failed - Products page was not reached",
             f"URL: {current_url}, DOM: {dom_summary}",
