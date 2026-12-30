@@ -229,6 +229,20 @@ class Config(BaseSettings):
         le=60,
         description="Hard timeout in seconds for each GOWA notification request",
     )
+    gowa_auth_username: str | None = Field(
+        default=None,
+        description=(
+            "GOWA Basic Auth username; required when notifications are enabled and "
+            "both GOWA_BASE_URL and GOWA_TARGET_JID are configured (fail-closed)"
+        ),
+    )
+    gowa_auth_password: str | None = Field(
+        default=None,
+        description=(
+            "GOWA Basic Auth password; required when notifications are enabled and "
+            "both GOWA_BASE_URL and GOWA_TARGET_JID are configured (fail-closed)"
+        ),
+    )
 
     @field_validator(
         "firefox_profile_dir",
@@ -351,16 +365,49 @@ def notifications_configured(config: Config) -> bool:
     )
 
 
+def validate_gowa_auth(config: Config) -> None:
+    """Fail clearly when GOWA notifications are configured without credentials.
+
+    Notifications opt-in but incomplete (no base URL or JID) remain a silent
+    no-op. Only the fully configured case with a missing/blank credential pair
+    is a hard error, because sending unauthenticated would fail at the gateway.
+    """
+    if not notifications_configured(config):
+        return
+    missing = [
+        name
+        for name, value in (
+            ("GOWA_AUTH_USERNAME", config.gowa_auth_username),
+            ("GOWA_AUTH_PASSWORD", config.gowa_auth_password),
+        )
+        if value is None or not value.strip()
+    ]
+    if missing:
+        names = ", ".join(missing)
+        raise ConfigurationError(
+            f"GOWA notifications are enabled but missing credential(s): {names}"
+        )
+    # Basic credentials never travel over plaintext: require HTTPS when auth is
+    # actually configured/required. HTTPS keeps its certificate verification on.
+    if urlparse(config.gowa_base_url or "").scheme != "https":
+        raise ConfigurationError(
+            "GOWA notifications with Basic Auth require an HTTPS base URL; "
+            "plaintext http:// is not permitted"
+        )
+
+
 def load_config() -> Config:
     """Load and validate configuration from environment."""
     try:
-        return Config()  # type: ignore[call-arg]  # pydantic-settings loads from env vars
+        config = Config()  # type: ignore[call-arg]  # pydantic-settings loads from env vars
     except ValidationError as e:
         missing = [err["loc"][0] for err in e.errors() if err["type"] == "missing"]
         if missing:
             names = ", ".join(sorted(str(name) for name in missing))
             raise ConfigurationError(f"Missing required environment variable(s): {names}") from e
         raise ConfigurationError("Invalid configuration values") from e
+    validate_gowa_auth(config)
+    return config
 
 
 def validate_paths(config: Config) -> None:

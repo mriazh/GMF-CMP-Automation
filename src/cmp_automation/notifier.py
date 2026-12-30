@@ -16,6 +16,7 @@ short allow-listed set of pipeline facts only, so a notification body is always
 short and can never leak path-shaped data.
 """
 
+import base64
 import json
 import logging
 import re
@@ -27,7 +28,7 @@ from datetime import date
 from typing import Protocol
 from urllib.parse import urlsplit, urlunsplit
 
-from .config import Config, notifications_configured
+from .config import Config, notifications_configured, validate_gowa_auth
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +90,8 @@ class NotifierConfig:
     target_jid: str
     device_id: str | None = None
     timeout_seconds: float = 5.0
+    auth_username: str | None = None
+    auth_password: str | None = None
 
     def __post_init__(self) -> None:
         """Normalize the endpoint so join logic never doubles a separator."""
@@ -102,11 +105,14 @@ class NotifierConfig:
             return None
         assert config.gowa_base_url is not None  # narrowed by notifications_configured
         assert config.gowa_target_jid is not None
+        validate_gowa_auth(config)  # fail closed before any transport is built
         return cls(
             base_url=config.gowa_base_url.rstrip("/"),
             target_jid=config.gowa_target_jid,
             device_id=config.gowa_device_id,
             timeout_seconds=config.gowa_timeout_seconds,
+            auth_username=config.gowa_auth_username,
+            auth_password=config.gowa_auth_password,
         )
 
 
@@ -273,6 +279,19 @@ class Notifier:
         """Recipient JID (never logged and never included in message bodies)."""
         return self._config.target_jid
 
+    def _credentials_are_complete(self) -> bool:
+        """Both credentials must be present and non-blank.
+
+        There is no unauthenticated path: a direct Notifier/NotifierConfig that
+        is missing either credential (including both being None) must reject
+        before transport rather than send without an Authorization header.
+        """
+        username = self._config.auth_username
+        password = self._config.auth_password
+        return bool(
+            username is not None and password is not None and username.strip() and password.strip()
+        )
+
     def send_event(
         self,
         event: str,
@@ -299,11 +318,37 @@ class Notifier:
         return self.send_message(message, event=event)
 
     def send_message(self, message: str, *, event: str = "MESSAGE") -> bool:
-        """Deliver an already-formatted message; failures stay non-fatal."""
+        """Deliver an already-formatted message; failures stay non-fatal.
+
+        When notifications are fully configured (base URL + target JID) but the
+        GOWA Basic Auth credentials are missing or blank, fail clearly before
+        any transport call: no request is made and no header is sent.
+        """
+        # Enforce credentials and TLS unconditionally for any actual send, so a
+        # directly constructed Notifier/NotifierConfig cannot reach transport
+        # unauthenticated over plaintext HTTP. (The public build_notifier still
+        # returns None for incomplete base URL/JID before constructing a Notifier.)
         url = f"{self._config.base_url}{SEND_PATH}"
+        if not self._credentials_are_complete():
+            logger.warning(
+                "Notification event=%s outcome=rejected reason=missing_auth endpoint=%s",
+                event,
+                redact_url(url),
+            )
+            return False
+        if urlsplit(url).scheme != "https":
+            logger.warning(
+                "Notification event=%s outcome=rejected reason=insecure_endpoint endpoint=%s",
+                event,
+                redact_url(url),
+            )
+            return False
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         if self._config.device_id:
             headers[DEVICE_HEADER] = self._config.device_id
+        if self._config.auth_username and self._config.auth_password:
+            credentials = f"{self._config.auth_username}:{self._config.auth_password}".encode()
+            headers["Authorization"] = "Basic " + base64.b64encode(credentials).decode("ascii")
         body = json.dumps({"phone": self._config.target_jid, "message": message}).encode("utf-8")
 
         transport = self._transport if self._transport is not None else http_post_json
@@ -345,7 +390,13 @@ class Notifier:
 
 
 def build_notifier(config: Config, *, transport: Transport | None = None) -> Notifier | None:
-    """Create a notifier, or return None when notifications are not configured."""
+    """Create a notifier, or return None when notifications are not configured.
+
+    Fully configured notifications must also carry complete Basic Auth
+    credentials; otherwise ``ConfigurationError`` is raised before any transport
+    call. Incomplete base URL/JID configuration stays a silent no-op (``None``).
+    """
+    validate_gowa_auth(config)
     notifier_config = NotifierConfig.from_config(config)
     if notifier_config is None:
         return None

@@ -556,6 +556,30 @@ class TestNotificationConfig:
         assert config.gowa_target_jid is None
         assert notifications_configured(config) is False
 
+    def test_http_base_url_with_auth_rejected(self, monkeypatch, tmp_path):
+        """Plaintext http:// GOWA with credentials configured is a hard error."""
+        self._set_base_env(monkeypatch, tmp_path)
+        monkeypatch.setenv("WHATSAPP_NOTIFICATIONS_ENABLED", "true")
+        monkeypatch.setenv("GOWA_BASE_URL", "http://gowa.example.invalid")
+        monkeypatch.setenv("GOWA_TARGET_JID", "6280000000000@s.whatsapp.net")
+        monkeypatch.setenv("GOWA_AUTH_USERNAME", "gw-user")
+        monkeypatch.setenv("GOWA_AUTH_PASSWORD", "s3cr3t")
+
+        with pytest.raises(ConfigurationError, match="HTTPS"):
+            load_config()
+
+    def test_https_base_url_with_auth_accepted(self, monkeypatch, tmp_path):
+        """HTTPS GOWA with credentials configures fine."""
+        self._set_base_env(monkeypatch, tmp_path)
+        monkeypatch.setenv("WHATSAPP_NOTIFICATIONS_ENABLED", "true")
+        monkeypatch.setenv("GOWA_BASE_URL", "https://gowa.example.invalid")
+        monkeypatch.setenv("GOWA_TARGET_JID", "6280000000000@s.whatsapp.net")
+        monkeypatch.setenv("GOWA_AUTH_USERNAME", "gw-user")
+        monkeypatch.setenv("GOWA_AUTH_PASSWORD", "s3cr3t")
+
+        config = load_config()
+        assert config.gowa_base_url == "https://gowa.example.invalid"
+
 
 class TestValidatePaths:
     """Tests for validate_paths function."""
@@ -704,3 +728,54 @@ class TestValidatePaths:
         validate_paths(config)
         assert nested_output_dir.exists()
         assert nested_output_dir.is_dir()
+
+
+class TestGowaBasicAuthConfig:
+    """Slice 1: GOWA Basic Auth credentials load from runtime env."""
+
+    def _set_base_env(self, monkeypatch, tmp_path):
+        """Populate the minimum required environment for Config()."""
+        monkeypatch.chdir(tmp_path)
+        profile_dir = tmp_path / "firefox_profile"
+        download_dir = tmp_path / "downloads"
+        profile_dir.mkdir(exist_ok=True)
+        download_dir.mkdir(exist_ok=True)
+        monkeypatch.setenv("CMP_USERNAME", "testuser")
+        monkeypatch.setenv("CMP_PASSWORD", "testpass")
+        monkeypatch.setenv("GMF_EMAIL", "test@example.com")
+        monkeypatch.setenv("GMF_PASSWORD", "mailpass")
+        monkeypatch.setenv("FIREFOX_PROFILE_DIR", str(profile_dir))
+        monkeypatch.setenv("DOWNLOAD_DIR", str(download_dir))
+
+    def test_credentials_default_to_none(self, monkeypatch, tmp_path):
+        """Without credentials configured, values stay unset (no fallback)."""
+        self._set_base_env(monkeypatch, tmp_path)
+        for key in ("GOWA_AUTH_USERNAME", "GOWA_AUTH_PASSWORD"):
+            monkeypatch.delenv(key, raising=False)
+
+        config = Config()
+        assert config.gowa_auth_username is None
+        assert config.gowa_auth_password is None
+
+    def test_credentials_load_from_runtime_env(self, monkeypatch, tmp_path):
+        """Credentials come only from GOWA_AUTH_USERNAME/GOWA_AUTH_PASSWORD."""
+        self._set_base_env(monkeypatch, tmp_path)
+        monkeypatch.setenv("GOWA_AUTH_USERNAME", "gateway-user")
+        monkeypatch.setenv("GOWA_AUTH_PASSWORD", "s3cr3t")
+
+        config = Config()
+        assert config.gowa_auth_username == "gateway-user"
+        assert config.gowa_auth_password == "s3cr3t"
+
+    def test_credentials_are_not_separate_settings_names(self, monkeypatch, tmp_path):
+        """Aliases such as GOWA_PASSWORD or HTTP_AUTH_USER do not override creds."""
+        self._set_base_env(monkeypatch, tmp_path)
+        monkeypatch.setenv("GOWA_AUTH_USERNAME", "u")
+        monkeypatch.setenv("GOWA_AUTH_PASSWORD", "p")
+        monkeypatch.setenv("GOWA_PASSWORD", "wrong")
+        monkeypatch.setenv("HTTP_AUTH_USER", "wrong")
+        monkeypatch.setenv("HTTP_AUTH_PASS", "wrong")
+
+        config = Config()
+        assert config.gowa_auth_username == "u"
+        assert config.gowa_auth_password == "p"

@@ -3,6 +3,7 @@
 Every test mocks the HTTP transport seam; no test may perform a real network call.
 """
 
+import base64
 import inspect
 import json
 import logging
@@ -94,6 +95,8 @@ def make_notifier_config(**overrides: object) -> NotifierConfig:
         "target_jid": DUMMY_JID,
         "device_id": None,
         "timeout_seconds": 5.0,
+        "auth_username": "dummy-auth-user",
+        "auth_password": "dummy-auth-pass",
     }
     values.update(overrides)
     return NotifierConfig(**values)  # type: ignore[arg-type]
@@ -138,6 +141,8 @@ class TestNotificationConfiguration:
             whatsapp_notifications_enabled=True,
             gowa_base_url=DUMMY_BASE_URL,
             gowa_target_jid=DUMMY_JID,
+            gowa_auth_username="gw-user",
+            gowa_auth_password="s3cr3t",
         )
         assert notifications_configured(config) is True
         built = build_notifier(config, transport=RecordingTransport())
@@ -221,12 +226,53 @@ class TestSendEventRequestContract:
             gowa_target_jid=DUMMY_JID,
             gowa_device_id=DUMMY_DEVICE_ID,
             gowa_timeout_seconds=3.0,
+            gowa_auth_username="gw-user",
+            gowa_auth_password="s3cr3t",
         )
         transport = RecordingTransport()
         client = build_notifier(config, transport=transport)
         assert client is not None
         client.send_event(EVENT_START, mode="full")
         assert transport.calls[0].timeout == 3.0
+
+    def test_http_post_json_forwards_authorization_timeout_body_and_method(self, monkeypatch):
+        """http_post_json passes Authorization through and preserves the contract."""
+        captured: dict[str, object] = {}
+
+        class FakeResponse:
+            status = 201
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_urlopen(request, timeout=None):
+            captured["url"] = request.full_url
+            captured["method"] = request.get_method()
+            captured["headers"] = {k.lower(): v for k, v in request.header_items()}
+            captured["body"] = request.data
+            captured["timeout"] = timeout
+            return FakeResponse()
+
+        monkeypatch.setattr(notifier.urllib.request, "urlopen", fake_urlopen)
+        body = b'{"phone": "1@s.whatsapp.net", "message": "hi"}'
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Authorization": "Basic dXNlcjpwYXNz",
+            "X-Device-Id": "dev-1",
+        }
+        status = http_post_json("https://gowa.example.invalid/send/message", body, headers, 2.5)
+
+        assert status == 201
+        assert captured["url"] == "https://gowa.example.invalid/send/message"
+        assert captured["method"] == "POST"
+        assert captured["body"] == body
+        assert captured["timeout"] == 2.5
+        assert captured["headers"]["authorization"] == "Basic dXNlcjpwYXNz"
+        assert captured["headers"]["x-device-id"] == "dev-1"
 
 
 class TestDefaultTransport:
@@ -645,3 +691,277 @@ class TestLoggingIsMetadataOnly:
         assert "gowa.example.invalid" in caplog.text
         assert DUMMY_JID not in caplog.text
         assert "2026-09-16" not in caplog.text
+
+
+class TestGowaBasicAuth:
+    """Slice 2: credentials on the outgoing request; fail closed before transport."""
+
+    def test_ascii_auth_header_is_standard_basic(self):
+        """Authorization is base64(UTF-8("user:pass")) and nothing else."""
+        transport = RecordingTransport()
+        client = Notifier(
+            make_notifier_config(auth_username="gw-user", auth_password="p@ss:word"),
+            transport=transport,
+        )
+
+        assert client.send_event(EVENT_START) is True
+        header = transport.calls[0].headers["Authorization"]
+        assert header == "Basic " + base64.b64encode(b"gw-user:p@ss:word").decode("ascii")
+        assert transport.calls[0].url == f"{DUMMY_BASE_URL}/send/message"
+
+    def test_unicode_auth_is_utf8_basic(self):
+        """Non-ASCII credentials are percent-decoded as UTF-8, not latin-1."""
+        transport = RecordingTransport()
+        client = Notifier(
+            make_notifier_config(auth_username="usér", auth_password="пароль🔐"),
+            transport=transport,
+        )
+
+        client.send_event(EVENT_SUCCESS)
+        expected = base64.b64encode("usér:пароль🔐".encode()).decode("ascii")
+        assert transport.calls[0].headers["Authorization"] == f"Basic {expected}"
+        # The old latin-1 path would produce a different, invalid header.
+        assert transport.calls[0].headers["Authorization"] != (
+            "Basic "
+            + base64.b64encode("usér:пароль🔐".encode("latin-1", "replace")).decode("ascii")
+        )
+
+    def test_whitespace_only_credentials_are_blank(self):
+        """Whitespace-only values count as absent, like config blanks."""
+        transport = RecordingTransport()
+        client = Notifier(
+            make_notifier_config(auth_username="   ", auth_password=" x "),
+            transport=transport,
+        )
+
+        assert client.send_event(EVENT_START) is False
+        assert transport.calls == []
+
+    def test_missing_credentials_do_not_call_transport(self):
+        """One credential set without the other never reaches the transport."""
+        transport = RecordingTransport()
+        client = Notifier(
+            make_notifier_config(auth_username="gw-user", auth_password=None),
+            transport=transport,
+        )
+
+        assert client.send_event(EVENT_START) is False
+        assert transport.calls == []
+
+    def test_missing_password_does_not_call_transport(self):
+        """Only the password is missing: still no transport call."""
+        transport = RecordingTransport()
+        client = Notifier(
+            make_notifier_config(auth_username="gw-user", auth_password=None),
+            transport=transport,
+        )
+
+        assert client.send_event(EVENT_START) is False
+        assert transport.calls == []
+
+    def test_both_credentials_absent_rejects_before_transport(self):
+        """Direct Notifier/NotifierConfig with both creds None rejects, no transport."""
+        transport = RecordingTransport()
+        client = Notifier(
+            make_notifier_config(auth_username=None, auth_password=None),
+            transport=transport,
+        )
+
+        assert client.send_event(EVENT_START) is False
+        assert transport.calls == []
+
+    def test_direct_notifier_incomplete_base_with_missing_credentials_rejects(self):
+        """Incomplete base URL without credentials never reaches transport."""
+        transport = RecordingTransport()
+        client = Notifier(
+            make_notifier_config(
+                base_url="",
+                auth_username=None,
+                auth_password=None,
+            ),
+            transport=transport,
+        )
+
+        assert client.send_event(EVENT_START) is False
+        assert transport.calls == []
+
+    def test_direct_notifier_incomplete_jid_with_missing_credentials_rejects(self):
+        """Incomplete JID without credentials never reaches transport."""
+        transport = RecordingTransport()
+        client = Notifier(
+            make_notifier_config(
+                target_jid="",
+                auth_username=None,
+                auth_password=None,
+            ),
+            transport=transport,
+        )
+
+        assert client.send_event(EVENT_START) is False
+        assert transport.calls == []
+
+    def test_direct_notifier_http_with_valid_credentials_rejects(self):
+        """Direct Notifier over plaintext http rejects before transport."""
+        transport = RecordingTransport()
+        client = Notifier(
+            make_notifier_config(
+                base_url="http://gowa.example.invalid",
+                auth_username="gw-user",
+                auth_password="s3cr3t",
+            ),
+            transport=transport,
+        )
+
+        assert client.send_event(EVENT_START) is False
+        assert transport.calls == []
+
+    def test_blank_credentials_reject_before_transport(self):
+        """Blank (whitespace-only) credentials also reject, no transport."""
+        transport = RecordingTransport()
+        client = Notifier(
+            make_notifier_config(auth_username="   ", auth_password="\t"),
+            transport=transport,
+        )
+
+        assert client.send_event(EVENT_START) is False
+        assert transport.calls == []
+
+    def test_auth_header_never_leaks_into_logs(self, caplog):
+        """Credentials never appear in log records, even on failure."""
+        transport = RecordingTransport(error=OSError("boom"))
+        client = Notifier(
+            make_notifier_config(auth_username="gw-user", auth_password="s3cr3t"),
+            transport=transport,
+        )
+
+        with caplog.at_level(logging.DEBUG):
+            assert client.send_event(EVENT_START) is False
+
+        logged = "\n".join(record.getMessage() for record in caplog.records)
+        assert "gw-user" not in logged
+        assert "s3cr3t" not in logged
+        assert base64.b64encode(b"gw-user:s3cr3t").decode("ascii") not in logged
+
+    def test_secret_not_in_payload_or_url(self):
+        """The body and endpoint carry no credentials."""
+        transport = RecordingTransport()
+        client = Notifier(
+            make_notifier_config(auth_username="gw-user", auth_password="s3cr3t"),
+            transport=transport,
+        )
+
+        client.send_event(EVENT_START, record_count=7)
+        assert transport.calls[0].url == f"{DUMMY_BASE_URL}/send/message"
+        assert "s3cr3t" not in str(transport.calls[0].payload)
+        assert "gw-user" not in str(transport.calls[0].payload)
+
+    def test_build_notifier_fails_closed_when_credentials_incomplete(self, tmp_path: Path):
+        """Enabled + base/JID with only one credential raises at construction."""
+        config = make_config(
+            tmp_path,
+            whatsapp_notifications_enabled=True,
+            gowa_base_url=DUMMY_BASE_URL,
+            gowa_target_jid=DUMMY_JID,
+            gowa_auth_username="gw-user",
+            gowa_auth_password=None,
+        )
+
+        transport = RecordingTransport()
+        with pytest.raises(ConfigurationError, match="GOWA_AUTH_PASSWORD"):
+            build_notifier(config, transport=transport)
+        assert transport.calls == []
+
+    @pytest.mark.parametrize(
+        "username,password",
+        [
+            (None, None),  # both absent
+            ("gw-user", None),  # only username
+            (None, "s3cr3t"),  # only password
+        ],
+    )
+    def test_build_notifier_rejects_incomplete_auth_before_transport(
+        self, tmp_path: Path, username: object, password: object
+    ):
+        """build_notifier raises ConfigurationError with zero transport calls."""
+        config = make_config(
+            tmp_path,
+            whatsapp_notifications_enabled=True,
+            gowa_base_url=DUMMY_BASE_URL,
+            gowa_target_jid=DUMMY_JID,
+            gowa_auth_username=username,
+            gowa_auth_password=password,
+        )
+        transport = RecordingTransport()
+
+        with pytest.raises(ConfigurationError, match="GOWA_AUTH"):
+            build_notifier(config, transport=transport)
+        assert transport.calls == []
+
+    def test_build_notifier_stays_noop_when_incomplete_base_or_jid(self, tmp_path: Path):
+        """Incomplete base/JID remains a silent no-op even with creds missing."""
+        missing_base = make_config(
+            tmp_path,
+            whatsapp_notifications_enabled=True,
+            gowa_base_url=None,
+            gowa_target_jid=DUMMY_JID,
+            gowa_auth_username=None,
+            gowa_auth_password=None,
+        )
+        missing_jid = make_config(
+            tmp_path,
+            whatsapp_notifications_enabled=True,
+            gowa_base_url=DUMMY_BASE_URL,
+            gowa_target_jid=None,
+            gowa_auth_username=None,
+            gowa_auth_password=None,
+        )
+        assert build_notifier(missing_base) is None
+        assert build_notifier(missing_jid) is None
+
+    def test_build_notifier_rejects_plaintext_http_with_auth(self, tmp_path: Path):
+        """HTTP base URL with credentials configured raises ConfigurationError."""
+        config = make_config(
+            tmp_path,
+            whatsapp_notifications_enabled=True,
+            gowa_base_url="http://gowa.example.invalid",
+            gowa_target_jid=DUMMY_JID,
+            gowa_auth_username="gw-user",
+            gowa_auth_password="s3cr3t",
+        )
+        transport = RecordingTransport()
+
+        with pytest.raises(ConfigurationError, match="HTTPS"):
+            build_notifier(config, transport=transport)
+        assert transport.calls == []
+
+    def test_build_notifier_accepts_https_with_auth(self, tmp_path: Path):
+        """HTTPS base URL with credentials builds a notifier."""
+        config = make_config(
+            tmp_path,
+            whatsapp_notifications_enabled=True,
+            gowa_base_url=DUMMY_BASE_URL,
+            gowa_target_jid=DUMMY_JID,
+            gowa_auth_username="gw-user",
+            gowa_auth_password="s3cr3t",
+        )
+        client = build_notifier(config, transport=RecordingTransport())
+        assert client is not None
+
+    def test_build_notifier_auth_is_served_by_transport(self, tmp_path: Path):
+        """Built notifier applies the header to every event."""
+        config = make_config(
+            tmp_path,
+            whatsapp_notifications_enabled=True,
+            gowa_base_url=DUMMY_BASE_URL,
+            gowa_target_jid=DUMMY_JID,
+            gowa_auth_username="gw-user",
+            gowa_auth_password="s3cr3t",
+        )
+        transport = RecordingTransport()
+        client = build_notifier(config, transport=transport)
+        assert client is not None
+
+        assert client.send_event(EVENT_START) is True
+        expected = "Basic " + base64.b64encode(b"gw-user:s3cr3t").decode("ascii")
+        assert transport.calls[0].headers["Authorization"] == expected
+        assert len(transport.calls) == 1

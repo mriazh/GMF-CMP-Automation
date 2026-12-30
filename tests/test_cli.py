@@ -1,6 +1,7 @@
 """Tests for the CLI entry point."""
 
 import argparse
+import base64
 import json
 import sys
 from collections.abc import Mapping
@@ -581,6 +582,11 @@ def build_notified_config(tmp_path: Path, **overrides: object) -> Config:
         "whatsapp_notifications_enabled": True,
         "gowa_base_url": DUMMY_GOWA_URL,
         "gowa_target_jid": DUMMY_GOWA_JID,
+        # GOWA notifications enabled with a base/JID now require credentials
+        # (fail closed before transport); default them here so pre-auth tests
+        # keep exercising the request path. Explicit None removes them.
+        "gowa_auth_username": "dummy-auth-user",
+        "gowa_auth_password": "dummy-auth-pass",
     }
     values.update(overrides)
     return Config(**values)  # type: ignore[arg-type]
@@ -618,6 +624,64 @@ class TestLifecycleNotifications:
         ):
             exit_code = await main()
         return exit_code, transport
+
+    @pytest.mark.asyncio
+    async def test_missing_auth_fails_before_transport(self, tmp_path: Path) -> None:
+        """Enabled + base/JID with a missing password never reaches the gateway."""
+        # Omit GOWA_AUTH_PASSWORD entirely: an explicit None is unset to
+        # pydantic-settings, which is the same "missing" runtime condition.
+        config = build_notified_config(tmp_path, gowa_auth_password="")
+        exit_code, transport = await self.run_main(config, build_args(mode="full"))
+
+        assert exit_code == 1
+        assert transport.calls == []
+
+    @pytest.mark.asyncio
+    async def test_blank_auth_fails_before_transport(self, tmp_path: Path) -> None:
+        """Blank credentials are treated as absent and block the request."""
+        config = build_notified_config(tmp_path, gowa_auth_password="   ")
+        exit_code, transport = await self.run_main(config, build_args(mode="full"))
+
+        assert exit_code == 1
+        assert transport.calls == []
+
+    @pytest.mark.asyncio
+    async def test_auth_header_sent_on_every_event(self, tmp_path: Path) -> None:
+        """Credentials appear as a UTF-8 Basic header on START and terminal events."""
+        config = build_notified_config(
+            tmp_path, gowa_auth_username="gw-user", gowa_auth_password="s3cr3t"
+        )
+        exit_code, transport = await self.run_main(config, build_args(mode="full"))
+
+        assert exit_code == 0
+        assert len(transport.calls) == 2
+        expected = "Basic " + base64.b64encode(b"gw-user:s3cr3t").decode("ascii")
+        for call in transport.calls:
+            assert call.headers["Authorization"] == expected
+        assert all("s3cr3t" not in str(call.payload) for call in transport.calls)
+        assert all("gw-user" not in str(call.payload) for call in transport.calls)
+
+    @pytest.mark.asyncio
+    async def test_notifications_without_credentials_fail_closed(self, tmp_path: Path) -> None:
+        """Base/JID with no credentials is a hard error before transport."""
+        # Build the config then blank both credentials out, so they are
+        # genuinely absent (an explicit None from pydantic-settings is unset).
+        config = build_notified_config(tmp_path)
+        config.gowa_auth_username = None
+        config.gowa_auth_password = None
+        exit_code, transport = await self.run_main(config, build_args(mode="full"))
+
+        assert exit_code == 1
+        assert transport.calls == []
+
+    @pytest.mark.asyncio
+    async def test_incomplete_notifications_stay_silent_noop(self, tmp_path: Path) -> None:
+        """Enabled but missing base/JID stays a silent no-op (existing behavior)."""
+        config = build_notified_config(tmp_path, gowa_base_url=None, gowa_target_jid=None)
+        exit_code, transport = await self.run_main(config, build_args(mode="full"))
+
+        assert exit_code == 0
+        assert transport.calls == []
 
     @pytest.mark.asyncio
     async def test_disabled_notifications_make_no_request(self, tmp_path: Path) -> None:

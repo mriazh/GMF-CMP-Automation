@@ -8,7 +8,7 @@ import time
 from datetime import date, datetime
 from pathlib import Path
 
-from .config import Config, load_config, validate_paths
+from .config import Config, load_config, validate_gowa_auth, validate_paths
 from .excel_report import ExcelReportGenerator
 from .exceptions import CMPAutomationError, ConfigurationError
 from .logging import log_run_boundary, setup_logging
@@ -307,6 +307,11 @@ async def main() -> int:
             else:
                 print("[!] Pilihan tidak valid.")
                 return 1
+
+        # Fail closed before any transport when GOWA notifications are fully
+        # configured but credentials are missing/blank. Incomplete (no base/JID)
+        # notifications remain a silent no-op.
+        validate_gowa_auth(config)
 
         # Build the optional notifier before validation so configuration
         # errors can still be reported. Unconfigured notifications resolve to
