@@ -1,5 +1,6 @@
 """Configuration management for CMP Automation."""
 
+import ipaddress
 from pathlib import Path
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
@@ -365,6 +366,34 @@ def notifications_configured(config: Config) -> bool:
     )
 
 
+def _is_loopback_base_url(base_url: str) -> bool:
+    """Return True when ``base_url`` targets a loopback address (plaintext-safe).
+
+    Loopback names/addresses: exactly ``localhost`` (case-insensitive), IPv4
+    loopback (``ipaddress.ip_address(host).is_loopback``), and IPv6 ``::1``.
+    Hostname-suffix lookalikes (``localhost.example.com``,
+    ``127.0.0.1.evil.example``) are remote and return False. IPv4 dotted-quad
+    and IPv6 bracketed literals are parsed; any non-numeric hostname is remote
+    unless it is exactly ``localhost``.
+    """
+    try:
+        parsed = urlparse(base_url or "")
+    except ValueError:
+        return False
+    host = parsed.hostname or ""
+    if host.lower() == "localhost":
+        return True
+    # IPv6 literal, possibly bracketed: "[::1]".
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    if host == "::1":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def validate_gowa_auth(config: Config) -> None:
     """Fail clearly when GOWA notifications are configured without credentials.
 
@@ -387,12 +416,14 @@ def validate_gowa_auth(config: Config) -> None:
         raise ConfigurationError(
             f"GOWA notifications are enabled but missing credential(s): {names}"
         )
-    # Basic credentials never travel over plaintext: require HTTPS when auth is
-    # actually configured/required. HTTPS keeps its certificate verification on.
-    if urlparse(config.gowa_base_url or "").scheme != "https":
+    # Basic credentials never travel over plaintext: require HTTPS for all remote
+    # hosts. Loopback (localhost, 127.0.0.0/8, ::1) is exempt so Debian installs
+    # can run GOWA over plaintext HTTP on the loopback interface with Basic Auth.
+    scheme = urlparse(config.gowa_base_url or "").scheme
+    if scheme != "https" and not _is_loopback_base_url(config.gowa_base_url or ""):
         raise ConfigurationError(
             "GOWA notifications with Basic Auth require an HTTPS base URL; "
-            "plaintext http:// is not permitted"
+            "plaintext http:// is not permitted except on loopback addresses"
         )
 
 

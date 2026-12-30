@@ -965,3 +965,114 @@ class TestGowaBasicAuth:
         expected = "Basic " + base64.b64encode(b"gw-user:s3cr3t").decode("ascii")
         assert transport.calls[0].headers["Authorization"] == expected
         assert len(transport.calls) == 1
+
+
+class TestGowaLoopbackAuth:
+    """Plaintext HTTP Basic Auth is allowed ONLY for loopback addresses.
+
+    Loopback hostnames/IPs accept HTTP with valid auth; remote names/IPs
+    (including RFC1918 and hostname-suffix lookalikes) reject HTTP; HTTPS
+    remote is accepted. A direct Notifier.send_message rejects insecure remote
+    and accepts loopback HTTP only if auth is present.
+    """
+
+    def _auth_cfg(self, **overrides: object) -> NotifierConfig:
+        values: dict[str, object] = {
+            "base_url": DUMMY_BASE_URL,
+            "target_jid": DUMMY_JID,
+            "device_id": None,
+            "timeout_seconds": 5.0,
+            "auth_username": "gw-user",
+            "auth_password": "s3cr3t",
+        }
+        values.update(overrides)
+        return NotifierConfig(**values)
+
+    def test_loopback_localhost_http_accepted_with_auth(self):
+        """http://localhost with valid creds reaches transport."""
+        transport = RecordingTransport()
+        client = Notifier(self._auth_cfg(base_url="http://localhost:3000"), transport=transport)
+        assert client.send_event(EVENT_START) is True
+        assert len(transport.calls) == 1
+        assert transport.calls[0].url == "http://localhost:3000/send/message"
+        assert "Authorization" in transport.calls[0].headers
+
+    def test_loopback_127_0_0_1_http_accepted_with_auth(self):
+        """http://127.0.0.1 with valid creds reaches transport."""
+        transport = RecordingTransport()
+        client = Notifier(self._auth_cfg(base_url="http://127.0.0.1:3000"), transport=transport)
+        assert client.send_event(EVENT_START) is True
+        assert len(transport.calls) == 1
+
+    def test_loopback_127_full_range_http_accepted_with_auth(self):
+        """http:// any 127.0.0.0/8 with valid creds reaches transport."""
+        transport = RecordingTransport()
+        client = Notifier(self._auth_cfg(base_url="http://127.5.6.7:3000"), transport=transport)
+        assert client.send_event(EVENT_START) is True
+        assert len(transport.calls) == 1
+
+    def test_loopback_ipv6_http_accepted_with_auth(self):
+        """http://[::1] with valid creds reaches transport."""
+        transport = RecordingTransport()
+        client = Notifier(self._auth_cfg(base_url="http://[::1]:3000"), transport=transport)
+        assert client.send_event(EVENT_START) is True
+        assert len(transport.calls) == 1
+
+    def test_https_remote_accepted_with_auth(self):
+        """https:// remote host with valid creds reaches transport."""
+        transport = RecordingTransport()
+        client = Notifier(
+            self._auth_cfg(base_url="https://gowa.example.invalid"), transport=transport
+        )
+        assert client.send_event(EVENT_START) is True
+        assert len(transport.calls) == 1
+
+    def test_http_remote_rejected_no_transport(self):
+        """http:// remote hostname with valid creds rejects, no transport."""
+        transport = RecordingTransport()
+        client = Notifier(
+            self._auth_cfg(base_url="http://gowa.example.invalid"), transport=transport
+        )
+        assert client.send_event(EVENT_START) is False
+        assert transport.calls == []
+
+    def test_http_remote_ip_rejected_no_transport(self):
+        """http:// remote IP with valid creds rejects, no transport."""
+        transport = RecordingTransport()
+        client = Notifier(self._auth_cfg(base_url="http://203.0.113.10"), transport=transport)
+        assert client.send_event(EVENT_START) is False
+        assert transport.calls == []
+
+    def test_http_rfc1918_rejected_no_transport(self):
+        """RFC1918 remote addresses are not loopback: rejected, no transport."""
+        transport = RecordingTransport()
+        for url in ("http://192.168.1.10", "http://10.0.0.5", "http://172.16.0.1"):
+            client = Notifier(self._auth_cfg(base_url=url), transport=transport)
+            transport.calls.clear()
+            assert client.send_event(EVENT_START) is False
+            assert transport.calls == []
+
+    def test_http_loopback_suffix_lookalike_rejected_no_transport(self):
+        """Hostname-suffix lookalikes are remote: rejected, no transport."""
+        transport = RecordingTransport()
+        for url in (
+            "http://localhost.example.com",
+            "http://my-localhost.internal",
+            "http://127.0.0.1.evil.example",
+        ):
+            client = Notifier(self._auth_cfg(base_url=url), transport=transport)
+            transport.calls.clear()
+            assert client.send_event(EVENT_START) is False
+            assert transport.calls == []
+
+    def test_http_loopback_without_auth_rejected_no_transport(self):
+        """Loopback HTTP without credentials still rejects before transport."""
+        transport = RecordingTransport()
+        client = Notifier(
+            self._auth_cfg(
+                base_url="http://localhost:3000", auth_username=None, auth_password=None
+            ),
+            transport=transport,
+        )
+        assert client.send_event(EVENT_START) is False
+        assert transport.calls == []

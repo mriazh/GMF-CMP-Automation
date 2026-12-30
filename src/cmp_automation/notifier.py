@@ -28,7 +28,7 @@ from datetime import date
 from typing import Protocol
 from urllib.parse import urlsplit, urlunsplit
 
-from .config import Config, notifications_configured, validate_gowa_auth
+from .config import Config, _is_loopback_base_url, notifications_configured, validate_gowa_auth
 
 logger = logging.getLogger(__name__)
 
@@ -336,7 +336,7 @@ class Notifier:
                 redact_url(url),
             )
             return False
-        if urlsplit(url).scheme != "https":
+        if urlsplit(url).scheme != "https" and not _is_loopback_base_url(url):
             logger.warning(
                 "Notification event=%s outcome=rejected reason=insecure_endpoint endpoint=%s",
                 event,

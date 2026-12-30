@@ -580,6 +580,90 @@ class TestNotificationConfig:
         config = load_config()
         assert config.gowa_base_url == "https://gowa.example.invalid"
 
+    def _set_gowa_auth_env(self, monkeypatch, tmp_path):
+        """Fully configured GOWA notifications with credentials."""
+        self._set_base_env(monkeypatch, tmp_path)
+        monkeypatch.setenv("WHATSAPP_NOTIFICATIONS_ENABLED", "true")
+        monkeypatch.setenv("GOWA_TARGET_JID", "6280000000000@s.whatsapp.net")
+        monkeypatch.setenv("GOWA_AUTH_USERNAME", "gw-user")
+        monkeypatch.setenv("GOWA_AUTH_PASSWORD", "s3cr3t")
+
+    def test_loopback_localhost_http_with_auth_accepted(self, monkeypatch, tmp_path):
+        """Plaintext http:// localhost with credentials is accepted (loopback exemption)."""
+        self._set_gowa_auth_env(monkeypatch, tmp_path)
+        monkeypatch.setenv("GOWA_BASE_URL", "http://localhost:3000")
+        config = load_config()
+        assert config.gowa_base_url == "http://localhost:3000"
+
+    def test_loopback_127_0_0_1_http_with_auth_accepted(self, monkeypatch, tmp_path):
+        """Plaintext http:// 127.0.0.1 with credentials is accepted (loopback exemption)."""
+        self._set_gowa_auth_env(monkeypatch, tmp_path)
+        monkeypatch.setenv("GOWA_BASE_URL", "http://127.0.0.1:3000")
+        config = load_config()
+        assert config.gowa_base_url == "http://127.0.0.1:3000"
+
+    def test_loopback_127_full_range_http_with_auth_accepted(self, monkeypatch, tmp_path):
+        """Plaintext http:// any 127.0.0.0/8 address with credentials is accepted."""
+        self._set_gowa_auth_env(monkeypatch, tmp_path)
+        monkeypatch.setenv("GOWA_BASE_URL", "http://127.5.6.7:3000")
+        config = load_config()
+        assert config.gowa_base_url == "http://127.5.6.7:3000"
+
+    def test_loopback_ipv6_http_with_auth_accepted(self, monkeypatch, tmp_path):
+        """Plaintext http:// ::1 with credentials is accepted (loopback exemption)."""
+        self._set_gowa_auth_env(monkeypatch, tmp_path)
+        monkeypatch.setenv("GOWA_BASE_URL", "http://[::1]:3000")
+        config = load_config()
+        assert config.gowa_base_url == "http://[::1]:3000"
+
+    def test_https_loopback_with_auth_accepted(self, monkeypatch, tmp_path):
+        """HTTPS loopback with credentials is accepted too."""
+        self._set_gowa_auth_env(monkeypatch, tmp_path)
+        monkeypatch.setenv("GOWA_BASE_URL", "https://localhost:3000")
+        config = load_config()
+        assert config.gowa_base_url == "https://localhost:3000"
+
+    def test_remote_hostname_http_with_auth_rejected(self, monkeypatch, tmp_path):
+        """Plaintext http:// remote hostname with credentials is rejected."""
+        self._set_gowa_auth_env(monkeypatch, tmp_path)
+        monkeypatch.setenv("GOWA_BASE_URL", "http://gowa.example.invalid:3000")
+        with pytest.raises(ConfigurationError, match="HTTPS"):
+            load_config()
+
+    def test_remote_ip_http_with_auth_rejected(self, monkeypatch, tmp_path):
+        """Plaintext http:// remote IP with credentials is rejected."""
+        self._set_gowa_auth_env(monkeypatch, tmp_path)
+        monkeypatch.setenv("GOWA_BASE_URL", "http://203.0.113.10:3000")
+        with pytest.raises(ConfigurationError, match="HTTPS"):
+            load_config()
+
+    def test_rfc1918_http_with_auth_rejected(self, monkeypatch, tmp_path):
+        """RFC1918 remote addresses are not loopback: plaintext http is rejected."""
+        self._set_gowa_auth_env(monkeypatch, tmp_path)
+        for url in ("http://192.168.1.10:3000", "http://10.0.0.5:3000", "http://172.16.0.1:3000"):
+            monkeypatch.setenv("GOWA_BASE_URL", url)
+            with pytest.raises(ConfigurationError, match="HTTPS"):
+                load_config()
+
+    def test_loopback_suffix_lookalike_http_rejected(self, monkeypatch, tmp_path):
+        """Hostname suffix lookalikes (localhost.example.com) are remote: rejected."""
+        self._set_gowa_auth_env(monkeypatch, tmp_path)
+        for url in (
+            "http://localhost.example.com:3000",
+            "http://my-localhost.internal:3000",
+            "http://127.0.0.1.evil.example:3000",
+        ):
+            monkeypatch.setenv("GOWA_BASE_URL", url)
+            with pytest.raises(ConfigurationError, match="HTTPS"):
+                load_config()
+
+    def test_invalid_ipv4_octet_not_loopback_rejected(self, monkeypatch, tmp_path):
+        """Invalid dotted IPv4 like 127.999.1.1 is not loopback: rejected."""
+        self._set_gowa_auth_env(monkeypatch, tmp_path)
+        monkeypatch.setenv("GOWA_BASE_URL", "http://127.999.1.1:3000")
+        with pytest.raises(ConfigurationError, match="HTTPS"):
+            load_config()
+
 
 class TestValidatePaths:
     """Tests for validate_paths function."""
