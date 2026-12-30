@@ -1076,3 +1076,107 @@ class TestGowaLoopbackAuth:
         )
         assert client.send_event(EVENT_START) is False
         assert transport.calls == []
+
+
+class TestGowaInsecureHttpOptIn:
+    """Direct Notifier.send_message mirrors the GOWA_ALLOW_INSECURE_HTTP policy.
+
+    default false rejects remote HTTP; true allows RFC1918 172.31.136.168 only;
+    public IPv4 HTTP is rejected even with the opt-in; HTTPS and loopback are
+    unaffected; missing/blank credentials are never permitted.
+    """
+
+    def _private_auth_cfg(self, **overrides: object) -> NotifierConfig:
+        values: dict[str, object] = {
+            "base_url": "http://172.31.136.168:3000",
+            "target_jid": DUMMY_JID,
+            "device_id": None,
+            "timeout_seconds": 5.0,
+            "auth_username": "gw-user",
+            "auth_password": "s3cr3t",
+            "allow_insecure_http": False,
+        }
+        values.update(overrides)
+        return NotifierConfig(**values)
+
+    def test_default_false_rejects_remote_http(self):
+        """Default opt-in off: RFC1918 remote HTTP rejects before transport."""
+        transport = RecordingTransport()
+        client = Notifier(self._private_auth_cfg(), transport=transport)
+        assert client.send_event(EVENT_START) is False
+        assert transport.calls == []
+
+    def test_opt_in_true_allows_rfc1918_private_ip(self):
+        """Opt-in on: RFC1918 172.31.136.168 HTTP with valid creds reaches transport."""
+        transport = RecordingTransport()
+        client = Notifier(self._private_auth_cfg(allow_insecure_http=True), transport=transport)
+        assert client.send_event(EVENT_START) is True
+        assert len(transport.calls) == 1
+        assert transport.calls[0].url == "http://172.31.136.168:3000/send/message"
+        assert "Authorization" in transport.calls[0].headers
+
+    def test_public_ipv4_http_rejected_even_with_opt_in(self):
+        """Public Internet HTTP is rejected even when opt-in is true."""
+        transport = RecordingTransport()
+        client = Notifier(
+            self._private_auth_cfg(base_url="http://203.0.113.10:3000", allow_insecure_http=True),
+            transport=transport,
+        )
+        assert client.send_event(EVENT_START) is False
+        assert transport.calls == []
+
+    def test_public_hostname_http_rejected_even_with_opt_in(self):
+        """Public hostname HTTP is rejected even when opt-in is true."""
+        transport = RecordingTransport()
+        client = Notifier(
+            self._private_auth_cfg(
+                base_url="http://gowa.example.invalid:3000", allow_insecure_http=True
+            ),
+            transport=transport,
+        )
+        assert client.send_event(EVENT_START) is False
+        assert transport.calls == []
+
+    def test_https_unaffected_by_opt_in(self):
+        """HTTPS remote is accepted regardless of the opt-in setting."""
+        transport = RecordingTransport()
+        client = Notifier(
+            self._private_auth_cfg(base_url="https://203.0.113.10:3000", allow_insecure_http=False),
+            transport=transport,
+        )
+        assert client.send_event(EVENT_START) is True
+        assert len(transport.calls) == 1
+
+    def test_loopback_http_unaffected_by_opt_in(self):
+        """Loopback HTTP remains allowed regardless of the opt-in setting."""
+        transport = RecordingTransport()
+        client = Notifier(
+            self._private_auth_cfg(base_url="http://localhost:3000", allow_insecure_http=False),
+            transport=transport,
+        )
+        assert client.send_event(EVENT_START) is True
+        assert len(transport.calls) == 1
+
+    def test_rfc1918_without_credentials_rejected(self):
+        """Private IP HTTP without credentials never reaches transport."""
+        transport = RecordingTransport()
+        client = Notifier(
+            self._private_auth_cfg(
+                allow_insecure_http=True, auth_username=None, auth_password=None
+            ),
+            transport=transport,
+        )
+        assert client.send_event(EVENT_START) is False
+        assert transport.calls == []
+
+    def test_rfc1918_blank_credentials_rejected(self):
+        """Blank credentials on private IP HTTP never reach transport."""
+        transport = RecordingTransport()
+        client = Notifier(
+            self._private_auth_cfg(
+                allow_insecure_http=True, auth_username="   ", auth_password="\t"
+            ),
+            transport=transport,
+        )
+        assert client.send_event(EVENT_START) is False
+        assert transport.calls == []

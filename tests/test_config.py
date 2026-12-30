@@ -664,6 +664,68 @@ class TestNotificationConfig:
         with pytest.raises(ConfigurationError, match="HTTPS"):
             load_config()
 
+    def test_insecure_http_defaults_false(self, monkeypatch, tmp_path):
+        """GOWA_ALLOW_INSECURE_HTTP defaults to false."""
+        self._set_base_env(monkeypatch, tmp_path)
+        monkeypatch.delenv("GOWA_ALLOW_INSECURE_HTTP", raising=False)
+        config = Config()
+        assert config.gowa_allow_insecure_http is False
+
+    def test_insecure_http_opt_in_true(self, monkeypatch, tmp_path):
+        """GOWA_ALLOW_INSECURE_HTTP=true is loaded as a boolean."""
+        self._set_base_env(monkeypatch, tmp_path)
+        monkeypatch.setenv("GOWA_ALLOW_INSECURE_HTTP", "true")
+        config = Config()
+        assert config.gowa_allow_insecure_http is True
+
+    def test_rfc1918_http_with_opt_in_accepted(self, monkeypatch, tmp_path):
+        """RFC1918 plaintext http is accepted when GOWA_ALLOW_INSECURE_HTTP=true."""
+        self._set_gowa_auth_env(monkeypatch, tmp_path)
+        monkeypatch.setenv("GOWA_ALLOW_INSECURE_HTTP", "true")
+        monkeypatch.setenv("GOWA_BASE_URL", "http://172.31.136.168:3000")
+        config = load_config()
+        assert config.gowa_base_url == "http://172.31.136.168:3000"
+
+    def test_rfc1918_http_without_opt_in_still_rejected(self, monkeypatch, tmp_path):
+        """RFC1918 plaintext http stays rejected without the explicit opt-in."""
+        self._set_gowa_auth_env(monkeypatch, tmp_path)
+        monkeypatch.delenv("GOWA_ALLOW_INSECURE_HTTP", raising=False)
+        monkeypatch.setenv("GOWA_BASE_URL", "http://172.31.136.168:3000")
+        with pytest.raises(ConfigurationError, match="HTTPS"):
+            load_config()
+
+    def test_public_ipv4_http_rejected_even_with_opt_in(self, monkeypatch, tmp_path):
+        """Public Internet plaintext http is rejected even with the opt-in set."""
+        self._set_gowa_auth_env(monkeypatch, tmp_path)
+        monkeypatch.setenv("GOWA_ALLOW_INSECURE_HTTP", "true")
+        monkeypatch.setenv("GOWA_BASE_URL", "http://203.0.113.10:3000")
+        with pytest.raises(ConfigurationError, match="HTTPS"):
+            load_config()
+
+    def test_public_hostname_http_rejected_even_with_opt_in(self, monkeypatch, tmp_path):
+        """Public hostname plaintext http is rejected even with the opt-in set."""
+        self._set_gowa_auth_env(monkeypatch, tmp_path)
+        monkeypatch.setenv("GOWA_ALLOW_INSECURE_HTTP", "true")
+        monkeypatch.setenv("GOWA_BASE_URL", "http://gowa.example.invalid:3000")
+        with pytest.raises(ConfigurationError, match="HTTPS"):
+            load_config()
+
+    def test_https_unaffected_by_opt_in(self, monkeypatch, tmp_path):
+        """HTTPS remote remains accepted regardless of the opt-in."""
+        self._set_gowa_auth_env(monkeypatch, tmp_path)
+        monkeypatch.setenv("GOWA_ALLOW_INSECURE_HTTP", "true")
+        monkeypatch.setenv("GOWA_BASE_URL", "https://203.0.113.10:3000")
+        config = load_config()
+        assert config.gowa_base_url == "https://203.0.113.10:3000"
+
+    def test_loopback_http_unaffected_by_opt_in(self, monkeypatch, tmp_path):
+        """Loopback plaintext http remains allowed regardless of the opt-in."""
+        self._set_gowa_auth_env(monkeypatch, tmp_path)
+        monkeypatch.delenv("GOWA_ALLOW_INSECURE_HTTP", raising=False)
+        monkeypatch.setenv("GOWA_BASE_URL", "http://localhost:3000")
+        config = load_config()
+        assert config.gowa_base_url == "http://localhost:3000"
+
 
 class TestValidatePaths:
     """Tests for validate_paths function."""

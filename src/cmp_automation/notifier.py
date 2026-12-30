@@ -28,7 +28,13 @@ from datetime import date
 from typing import Protocol
 from urllib.parse import urlsplit, urlunsplit
 
-from .config import Config, _is_loopback_base_url, notifications_configured, validate_gowa_auth
+from .config import (
+    Config,
+    _is_loopback_base_url,
+    _is_private_base_url,
+    notifications_configured,
+    validate_gowa_auth,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +98,7 @@ class NotifierConfig:
     timeout_seconds: float = 5.0
     auth_username: str | None = None
     auth_password: str | None = None
+    allow_insecure_http: bool = False
 
     def __post_init__(self) -> None:
         """Normalize the endpoint so join logic never doubles a separator."""
@@ -113,6 +120,7 @@ class NotifierConfig:
             timeout_seconds=config.gowa_timeout_seconds,
             auth_username=config.gowa_auth_username,
             auth_password=config.gowa_auth_password,
+            allow_insecure_http=config.gowa_allow_insecure_http,
         )
 
 
@@ -337,12 +345,13 @@ class Notifier:
             )
             return False
         if urlsplit(url).scheme != "https" and not _is_loopback_base_url(url):
-            logger.warning(
-                "Notification event=%s outcome=rejected reason=insecure_endpoint endpoint=%s",
-                event,
-                redact_url(url),
-            )
-            return False
+            if not (self._config.allow_insecure_http and _is_private_base_url(url)):
+                logger.warning(
+                    "Notification event=%s outcome=rejected reason=insecure_endpoint endpoint=%s",
+                    event,
+                    redact_url(url),
+                )
+                return False
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         if self._config.device_id:
             headers[DEVICE_HEADER] = self._config.device_id

@@ -244,6 +244,15 @@ class Config(BaseSettings):
             "both GOWA_BASE_URL and GOWA_TARGET_JID are configured (fail-closed)"
         ),
     )
+    gowa_allow_insecure_http: bool = Field(
+        default=False,
+        description=(
+            "Opt-in: permit authenticated plaintext HTTP to a private GOWA gateway "
+            "(RFC1918 IPv4 / IPv6 unique-local). Public Internet HTTP is always "
+            "rejected. Loopback HTTP remains allowed regardless. Never send "
+            "credentials over public or untrusted networks."
+        ),
+    )
 
     @field_validator(
         "firefox_profile_dir",
@@ -366,6 +375,42 @@ def notifications_configured(config: Config) -> bool:
     )
 
 
+def _is_private_base_url(base_url: str) -> bool:
+    """Return True when ``base_url`` targets a private IP address.
+
+    IPv4: RFC1918 (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16) via
+    ``ipaddress.IPv4Address.is_private``. IPv6: unique-local/private
+    (fc00::/7) via ``ipaddress.IPv6Address.is_private``. Hostnames and
+    non-literal addresses are not private and return False; loopback is
+    handled separately by ``_is_loopback_base_url``.
+    """
+    try:
+        parsed = urlparse(base_url or "")
+    except ValueError:
+        return False
+    host = parsed.hostname or ""
+    if host.lower() == "localhost":
+        return False
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if addr.is_loopback:
+        return False
+    # RFC1918 IPv4 (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16) and IPv6
+    # unique-local/private (fc00::/7). TEST-NET/documentation blocks such as
+    # 203.0.113.0/24 are public/example space and are not private.
+    private_nets = (
+        ipaddress.IPv4Network("10.0.0.0/8"),
+        ipaddress.IPv4Network("172.16.0.0/12"),
+        ipaddress.IPv4Network("192.168.0.0/16"),
+        ipaddress.IPv6Network("fc00::/7"),
+    )
+    return any(addr in net for net in private_nets if addr.version == net.version)
+
+
 def _is_loopback_base_url(base_url: str) -> bool:
     """Return True when ``base_url`` targets a loopback address (plaintext-safe).
 
@@ -419,12 +464,19 @@ def validate_gowa_auth(config: Config) -> None:
     # Basic credentials never travel over plaintext: require HTTPS for all remote
     # hosts. Loopback (localhost, 127.0.0.0/8, ::1) is exempt so Debian installs
     # can run GOWA over plaintext HTTP on the loopback interface with Basic Auth.
+    # With the explicit opt-in GOWA_ALLOW_INSECURE_HTTP, plaintext HTTP to a
+    # private RFC1918/IPv6-unique-local gateway is also permitted; public
+    # Internet HTTP is always rejected.
     scheme = urlparse(config.gowa_base_url or "").scheme
     if scheme != "https" and not _is_loopback_base_url(config.gowa_base_url or ""):
-        raise ConfigurationError(
-            "GOWA notifications with Basic Auth require an HTTPS base URL; "
-            "plaintext http:// is not permitted except on loopback addresses"
-        )
+        if not (
+            config.gowa_allow_insecure_http and _is_private_base_url(config.gowa_base_url or "")
+        ):
+            raise ConfigurationError(
+                "GOWA notifications with Basic Auth require an HTTPS base URL; "
+                "plaintext http:// is not permitted except on loopback addresses, "
+                "or on a private address with GOWA_ALLOW_INSECURE_HTTP=true"
+            )
 
 
 def load_config() -> Config:
